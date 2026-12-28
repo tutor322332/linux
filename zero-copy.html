@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zero-copy techniques in Linux</title>
+<meta property="og:image" content="https://upload.wikimedia.org/wikipedia/commons/thumb/3/35/Tux.svg/250px-Tux.svg.png" />
+<meta name="Description" content="Zero-copy techniques in Linux">
+
+<style>
+:root{color-scheme:dark;--bg:#0e131a;--panel:#161d27;--line:#29333f;--text:#d5dde7;--head:#f4f7fa;--dim:#8d9aab;--cpu:#f2a65a;--dma:#62c9b8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+article{max-width:780px;margin:0 auto;padding:56px 22px 80px}
+h1,h2,h3{color:var(--head);line-height:1.2;text-wrap:balance}
+h1{font-size:clamp(2rem,6vw,3rem);letter-spacing:-.02em;margin:0 0 28px}
+h2{font-size:1.5rem;margin:56px 0 12px}
+h3{font-size:1.1rem;margin:30px 0 8px}
+p,ul{margin:0 0 16px}
+li{margin-bottom:6px}
+code,pre{font-family:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,monospace}
+code{font-size:.88em;background:var(--panel);padding:.1em .35em;border-radius:4px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px 18px;overflow-x:auto;font-size:13.5px;line-height:1.55;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:inherit}
+pre i{color:var(--dim);font-style:normal}
+.path{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 14px;font-size:14px}
+.path span{border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:6px 10px}
+.path b{font-weight:600;font-size:12.5px;color:var(--dma)}
+.path b.c{color:var(--cpu)}
+.scroll{overflow-x:auto;margin-bottom:18px}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:14.5px}
+th,td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-bottom:1px solid var(--line)}
+th{color:var(--head)}
+</style>
+</head>
+<body>
+<article>
+<h1>Zero-copy techniques in Linux</h1>
+
+<p>“Zero-copy” means the CPU does not copy payload bytes between buffers. Devices still move data by DMA. The kernel passes page references instead, or maps the same pages into more than one address space. The gain is lower CPU time, memory bandwidth use and cache pollution.</p>
+
+<h2>The baseline: read() and write()</h2>
+<p>Sending a file over a socket with a read/write loop costs two CPU copies per byte, plus two system calls per chunk. On a page cache miss:</p>
+<div class="path"><span>Disk</span><b>DMA →</b><span>Page cache</span><b class="c">CPU →</b><span>User buffer</span><b class="c">CPU →</b><span>Socket buffer</span><b>DMA →</b><span>NIC</span></div>
+
+<h2>mmap()</h2>
+<p><code>mmap()</code> maps page cache pages into the process, so <code>write()</code> copies straight from the page cache to the socket buffer. One CPU copy remains.</p>
+<ul>
+<li>Page faults and TLB maintenance can cost more than the copy, especially for small files. <code>MAP_POPULATE</code>, <code>madvise()</code> and huge pages reduce faults.</li>
+<li>If another process truncates the file, touching the lost range raises <code>SIGBUS</code>.</li>
+</ul>
+
+<h2>sendfile()</h2>
+<p><code>sendfile()</code> transfers between two descriptors inside the kernel. With a socket as destination and a NIC that supports scatter-gather and checksum offload, socket buffers point at page cache pages directly.</p>
+<div class="path"><span>Disk</span><b>DMA →</b><span>Page cache</span><b>page refs →</b><span>Socket buffer</span><b>DMA →</b><span>NIC</span></div>
+<pre><code>off_t off = 0;
+while (off &lt; st.st_size) {
+    ssize_t n = sendfile(sock, fd, &amp;off, st.st_size - off); <i>/* advances off */</i>
+    if (n &gt; 0) continue;
+    if (n == 0) break;                      <i>/* file shrank */</i>
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN) { wait_writable(sock); continue; }
+    return -1;
+}</code></pre>
+<p>The input must be a file that supports mmap-like reads, not a socket. A regular file is accepted as output, but the data is then copied into its page cache. To combine headers with the file body, send headers with <code>MSG_MORE</code> or use <code>TCP_CORK</code>.</p>
+
+<h2>splice(), tee() and vmsplice()</h2>
+<p>These calls use a pipe as an in-kernel list of page references.</p>
+<ul>
+<li><code>splice()</code> moves data between a pipe and another descriptor.</li>
+<li><code>tee()</code> duplicates references from one pipe to another without consuming the source.</li>
+<li><code>vmsplice()</code> attaches user memory to a pipe. Do not modify that memory until the final consumer is done with it; there is no general completion signal.</li>
+</ul>
+<p>A socket-to-socket proxy splices through a pipe. Some copying can still occur, depending on how the NIC and driver lay out received data.</p>
+<pre><code>int p[2];
+pipe2(p, O_CLOEXEC);
+
+ssize_t n = splice(in_sock, NULL, p[1], NULL, 65536, SPLICE_F_MOVE);
+while (n &gt; 0) {
+    ssize_t m = splice(p[0], NULL, out_sock, NULL, n, 0);
+    if (m &lt;= 0) break;                      <i>/* handle errors */</i>
+    n -= m;
+}</code></pre>
+<p><code>SPLICE_F_MOVE</code> has been a no-op since 2.6.21. Pipe capacity defaults to 16 pages and can be raised with <code>F_SETPIPE_SZ</code>.</p>
+<script async src="//pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+<!-- 728x90 -->
+<ins class="adsbygoogle"
+     style="display:inline-block;width:728px;height:90px"
+     data-ad-client="ca-pub-6354658871288161"
+     data-ad-slot="2045626349"></ins>
+<script>
+(adsbygoogle = window.adsbygoogle || []).push({});
+</script>
+
+<h2>copy_file_range() and reflinks</h2>
+<p>For file-to-file copies, <code>copy_file_range()</code> lets the filesystem share extents (Btrfs, XFS with reflink) or copy on the server (NFS 4.2, SMB). Otherwise the kernel copies the data itself. Since 5.19, cross-filesystem use requires both sides to be the same filesystem type with support for it.</p>
+<pre><code>while (len &gt; 0) {
+    ssize_t n = copy_file_range(src, NULL, dst, NULL, len, 0);
+    if (n &lt;= 0) break;   <i>/* on EXDEV or EOPNOTSUPP, fall back */</i>
+    len -= n;
+}</code></pre>
+<p>When a clone is required rather than preferred, use <code>ioctl(dst, FICLONE, src)</code>, which fails instead of copying.</p>
+
+<h2>MSG_ZEROCOPY</h2>
+<p>Available for TCP since 4.14 and UDP since 5.0. The kernel pins user pages and transmits from them. <code>send()</code> returning does not release the buffer: wait for a notification on the socket error queue.</p>
+<pre><code>int one = 1;
+setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &amp;one, sizeof(one));
+send(fd, buf, len, MSG_ZEROCOPY);      <i>/* buf is now shared with the kernel */</i>
+
+<i>/* later, when poll() reports POLLERR */</i>
+char ctrl[128];
+struct msghdr msg = { .msg_control = ctrl, .msg_controllen = sizeof(ctrl) };
+if (recvmsg(fd, &amp;msg, MSG_ERRQUEUE) &gt;= 0) {
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&amp;msg);
+    struct sock_extended_err *e = (void *)CMSG_DATA(cm);
+    if (e-&gt;ee_errno == 0 &amp;&amp; e-&gt;ee_origin == SO_EE_ORIGIN_ZEROCOPY) {
+        <i>/* send calls e-&gt;ee_info .. e-&gt;ee_data are complete */</i>
+    }
+}</code></pre>
+<p>Pinning and notification overhead mean it usually pays off only above roughly 10 KB per send. If <code>ee_code</code> has <code>SO_EE_CODE_ZEROCOPY_COPIED</code> set, the kernel copied anyway, as it does on loopback.</p>
+
+<h2>io_uring</h2>
+<h3>Zero-copy send</h3>
+<p><code>IORING_OP_SEND_ZC</code> (6.0) posts a result completion and, when flagged <code>IORING_CQE_F_MORE</code>, a later notification that releases the buffer.</p>
+<pre><code>io_uring_prep_send_zc(io_uring_get_sqe(&amp;ring), sock, buf, len, 0, 0);
+io_uring_submit(&amp;ring);
+
+int more;
+do {
+    struct io_uring_cqe *cqe;
+    if (io_uring_wait_cqe(&amp;ring, &amp;cqe) &lt; 0) return -1;
+    if (!(cqe-&gt;flags &amp; IORING_CQE_F_NOTIF))
+        sent = cqe-&gt;res;               <i>/* bytes or -errno */</i>
+    more = cqe-&gt;flags &amp; IORING_CQE_F_MORE;
+    io_uring_cqe_seen(&amp;ring, cqe);
+} while (more);
+<i>/* buf is reusable only now */</i></code></pre>
+
+<h3>Registered buffers and direct I/O</h3>
+<p>Registering buffers pins them once instead of on every operation. Combined with <code>O_DIRECT</code> and <code>IORING_OP_READ_FIXED</code> or <code>WRITE_FIXED</code>, storage DMA targets user memory and bypasses the page cache. Offsets, lengths and addresses must meet the alignment reported by <code>statx()</code> with <code>STATX_DIOALIGN</code>.</p>
+
+<h3>Zero-copy receive</h3>
+<p>Since 6.15, <code>IORING_OP_RECV_ZC</code> lets the NIC place TCP payloads in user memory while the kernel stack processes headers. It needs header/data split, flow steering to a dedicated RX queue and driver support. Consumed buffers go back through a refill ring.</p>
+
+<h2>Other network paths</h2>
+<h3>TCP_ZEROCOPY_RECEIVE</h3>
+<p>Since 4.18, an application can <code>mmap()</code> a TCP socket and use <code>getsockopt()</code> to map received pages into that region. Payload must be page-aligned, which constrains MTU and requires header split. Unaligned remainders are copied.</p>
+<h3>AF_XDP</h3>
+<p>An XDP program redirects frames to a socket backed by a user memory area (UMEM), exchanged through Fill, Completion, RX and TX rings. <code>XDP_ZEROCOPY</code> requires driver support; <code>XDP_COPY</code> works more widely. The application receives raw frames and must supply any protocol processing.</p>
+<h3>Device memory TCP</h3>
+<p>Payload moves between the NIC and a dma-buf, such as GPU memory, without staging in host RAM. Receive arrived in 6.12 and transmit in 6.16. Both depend on NIC support.</p>
+
+<h2>Choosing a technique</h2>
+<div class="scroll"><table>
+<tr><th>Workload</th><th>Use</th><th>Main constraint</th></tr>
+<tr><td>Static file to socket</td><td><code>sendfile()</code></td><td>No userspace transformation</td></tr>
+<tr><td>Socket proxy</td><td><code>splice()</code></td><td>Needs an intermediate pipe</td></tr>
+<tr><td>File to file</td><td><code>copy_file_range()</code></td><td>Acceleration depends on filesystem</td></tr>
+<tr><td>Large sends from memory</td><td><code>MSG_ZEROCOPY</code>, <code>SEND_ZC</code></td><td>Asynchronous buffer ownership</td></tr>
+<tr><td>High-rate TCP receive</td><td>io_uring <code>RECV_ZC</code></td><td>NIC features and queue setup</td></tr>
+<tr><td>Packet processing</td><td>AF_XDP</td><td>No kernel TCP stack</td></tr>
+</table></div>
+
+<h2>Pitfalls</h2>
+<ul>
+<li><strong>Mutation in flight.</strong> Shared pages can change before transmission or retransmission. This applies to user buffers and to files sent with <code>sendfile()</code>.</li>
+<li><strong>TLS.</strong> Encryption in userspace defeats <code>sendfile()</code>. Kernel TLS restores it, but software kTLS still writes ciphertext to new buffers. Avoiding that needs NIC TLS offload and <code>TLS_TX_ZEROCOPY_RO</code>.</li>
+<li><strong>Limits.</strong> Pinned memory counts against limits such as <code>RLIMIT_MEMLOCK</code>. Handle <code>ENOBUFS</code> and <code>ENOMEM</code>.</li>
+<li><strong>Small messages.</strong> A copy of a few kilobytes from hot cache is often cheaper than the bookkeeping.</li>
+</ul>
+
+<h2>Measure</h2>
+<p>Profile before and after with production-like sizes and a real NIC, not loopback. Look for <code>_copy_to_iter</code>, <code>_copy_from_iter</code> or <code>rep_movs_alternative</code> (x86) in the profile, and compare CPU time per gigabyte as well as throughput.</p>
+<pre><code>perf top -g -p "$PID"
+perf stat -e task-clock,context-switches,cache-misses -p "$PID" -- sleep 30</code></pre>
+</article>
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-6354658871288161"
+     crossorigin="anonymous"></script>
+<!-- responsive2 -->
+<ins class="adsbygoogle"
+     style="display:block"
+     data-ad-client="ca-pub-6354658871288161"
+     data-ad-slot="1619168262"
+     data-ad-format="auto"
+     data-full-width-responsive="true"></ins>
+<script>
+     (adsbygoogle = window.adsbygoogle || []).push({});
+</script>
+
+<script type="text/javascript">
+var sc_project=9411562; 
+var sc_invisible=1; 
+var sc_security="cb2fda34"; 
+var scJsHost = (("https:" == document.location.protocol) ?
+"https://secure." : "http://www.");
+document.write("<sc"+"ript type='text/javascript' src='" +
+scJsHost+
+"statcounter.com/counter/counter.js'></"+"script>");
+</script>
+<noscript><div class="statcounter"><a title="web analytics"
+href="http://statcounter.com/" target="_blank"><img
+class="statcounter"
+src="http://c.statcounter.com/9411562/0/cb2fda34/1/"
+alt="web analytics"></a></div></noscript>
+</body>
+</html>
